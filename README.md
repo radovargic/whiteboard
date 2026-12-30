@@ -20,6 +20,12 @@ Lines pass exactly through the recorded pointer positions and are rendered on wh
 
 It works offline after the first visit. An update is downloaded in the background and used on the next start; the version is shown in **?** (Controls).
 
+## macOS app
+
+The same whiteboard in a native window (Swift + WKWebView), offline, for macOS 12 or newer (Apple Silicon and Intel). Get the DMG from [Releases](../../releases/latest); first-launch steps are in its `README.txt`.
+
+The drawing is kept separately from the browser version. Build: `macos/build_dmg.sh` (settings in `macos/app.conf`, needs the Xcode Command Line Tools).
+
 ## Files
 
 - `app.js` – drawing, selection, history, export
