@@ -8,7 +8,7 @@ Static page (HTML + CSS + JS), no libraries, no build step. The drawing stays in
 - every stroke can be selected, moved, duplicated, recolored, resized in width and deleted; full undo
 - line width 1–40 px, any color
 - endless board with zoom from 1 % to 6400 %
-- export to SVG (every stroke is a separate vector object), PNG or clipboard
+- export to SVG (every stroke is a separate vector object), PNG or clipboard (the whole drawing or just the selection)
 
 Lines pass exactly through the recorded pointer positions and are rendered on whole device pixels, so a finished stroke looks the same as while drawing it and does not blur when moved.
 

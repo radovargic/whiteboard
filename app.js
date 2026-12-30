@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 'v1', APP_DATE = '2026-12-30';
+const APP_VERSION = 'v2', APP_DATE = '2026-12-30';
 
 /* ───────── Stav ───────── */
 const COLORS = ['#1b1f24', '#d92d20', '#f07c00', '#16833b', '#1757d6', '#8b3fd1', '#8a929e'];  // názvy sú v i18n.js
@@ -693,6 +693,7 @@ function syncUI() {
   $('styleBtn').style.setProperty('--w', Math.max(1.5, Math.min(13, (w || width) / 2)) + 'px');
   $('undo').disabled = !undoStack.length;
   $('redo').disabled = !redoStack.length;
+  $('copySel').disabled = !selection.size;
   $('clear').disabled = $('copy').disabled = $('save').disabled = $('saveSvg').disabled = !items.length;
   $('grid').setAttribute('aria-pressed', grid);
   updateCursor();
@@ -737,8 +738,8 @@ function toast(msg) {
 }
 
 /* ───────── Export ───────── */
-function renderPNG() {
-  const b = unionBox(items), pad = 24;
+function renderPNG(list = items) {
+  const b = unionBox(list), pad = 24;
   const w = Math.ceil(b.x1 - b.x0) + pad * 2, h = Math.ceil(b.y1 - b.y0) + pad * 2;
   // Bezpečná hranica veľkosti plátna naprieč prehliadačmi.
   const s = Math.min(Math.max(2, k), 8192 / Math.max(w, h));
@@ -747,7 +748,7 @@ function renderPNG() {
   const ctx = c.getContext('2d');
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
   const ox = Math.round((pad - b.x0) * s), oy = Math.round((pad - b.y0) * s);
-  for (const it of items) drawItem(ctx, it, s, ox, oy);
+  for (const it of list) drawItem(ctx, it, s, ox, oy);
   return new Promise((ok, no) => c.toBlob(x => x ? ok(x) : no(new Error('toBlob')), 'image/png'));
 }
 // Každý ťah je samostatný vektorový objekt s rovnakou geometriou ako na ploche.
@@ -799,13 +800,14 @@ async function savePNG() {
   try { await deliver(await renderPNG(), 'png'); }
   catch { toast(t('pngFail')); }
 }
-async function copyPNG() {
-  if (!items.length) return;
+async function copyPNG(list = items, done = 'copied') {
+  if (!list.length) return;
   try {
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': renderPNG() })]);
-    toast(t('copied'));
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': renderPNG(list) })]);
+    toast(t(done));
   } catch { toast(t('copyFail')); }
 }
+const copySelection = () => copyPNG(selected(), 'copiedSel');
 async function toggleFull() {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
@@ -822,7 +824,7 @@ document.querySelectorAll('.panel').forEach(p => p.addEventListener('mousedown',
 document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
 $('width').oninput = e => setWidth(+e.target.value);
 $('width').addEventListener('pointerup', e => e.target.blur());
-Object.entries({ undo, redo, clear: clearAll, grid: toggleGrid, copy: copyPNG, save: savePNG, saveSvg: saveSVG, full: toggleFull,
+Object.entries({ undo, redo, clear: clearAll, grid: toggleGrid, copy: copyPNG, copySel: copySelection, copySel2: copySelection, save: savePNG, saveSvg: saveSVG, full: toggleFull,
   zoomIn: () => zoomStep(1), zoomOut: () => zoomStep(-1), zoomReset: () => { if (!op) zoomTo(1); }, fit: goHome,
   dup: duplicateSelection, del: deleteSelection, help: () => $('helpDialog').showModal() })
   .forEach(([id, fn]) => $(id).onclick = () => fn());
@@ -838,7 +840,7 @@ addEventListener('keydown', e => {
     if (e.altKey) return;
     if (e.code === 'Digit0' || e.code === 'Numpad0') { e.preventDefault(); if (!op) zoomTo(1); return; }
     if ((key === '+' && e.code !== 'Digit1') || key === '=' || key === '-') { e.preventDefault(); zoomStep(key === '-' ? -1 : 1); return; }
-    const fn = { z: e.shiftKey ? redo : undo, y: redo, s: e.shiftKey ? savePNG : saveSVG, c: copyPNG, d: duplicateSelection,
+    const fn = { z: e.shiftKey ? redo : undo, y: redo, s: e.shiftKey ? savePNG : saveSVG, c: selection.size ? copySelection : copyPNG, d: duplicateSelection,
       a: () => { if (op) return; setTool('select'); selection = new Set(items.map(i => i.id)); syncUI(); invalidate(true); } }[key];
     if (fn) { e.preventDefault(); fn(); }
     return;
