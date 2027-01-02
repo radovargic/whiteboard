@@ -1,0 +1,4 @@
+No-Guess Sudoku 35
+…/webapp.MpMFEi/stage/No-Guess Sudoku.app: replacing existing signature
+hdiutil: WARNING: 'hdiutil create -volname -format ...' is deprecated. Please use 'diskutil image create from/blank --volumeName --format ...' instead.
+Hotovo: …/scratch-2026-12-30-85e4a2/macos-apps/dist/NoGuessSudoku-35.dmg
