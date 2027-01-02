@@ -2,7 +2,9 @@
 // (Contents/Resources/web) cez schému webapp://app/…, menu, dialógy, ukladanie a otváranie súborov.
 // Rovnaký súbor používa viac aplikácií; čím sa líšia, je v app.conf (build_dmg.sh to zapíše do Info.plist).
 
+import AuthenticationServices
 import Cocoa
+import CryptoKit
 import UniformTypeIdentifiers
 import WebKit
 
@@ -13,6 +15,8 @@ let isSlovak = info("WebAppLang") == "sk"
 let handlesDocs = info("WebAppDocuments") == "yes"   // FileComp: otváranie súborov z Findera a uloženie na pôvodné miesto
 
 let drawsCanvas = info("WebAppCanvas") == "yes"       // Whiteboard: kopíruje obrázky a ⌘C, ⌘A, ⌘S, ⌘+ patria kresbe
+
+let googleClient = info("WebAppGoogleClient")          // Whiteboard: synchronizácia cez Google Drive, prázdne = vypnutá
 
 func L(_ en: String, _ sk: String) -> String { isSlovak ? sk : en }
 
@@ -47,6 +51,7 @@ let bootScript = """
 (() => {
   const call = (cmd, args) => window.webkit.messageHandlers.webapp.postMessage(Object.assign({ cmd }, args));
   // hry podľa toho nezobrazia tip na inštaláciu a vypíšu verziu ako aplikáciu
+  if (\(!googleClient.isEmpty)) window.__googleNative = true;
   Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
   if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value: { writeText: (text) => call('copy', { text: String(text) }) } });
   const toB64 = async (blob) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
@@ -108,6 +113,106 @@ final class AppWebView: WKWebView {
     }
 }
 
+// MARK: - Prihlásenie do Googlu
+
+// Google nepovoľuje prihlásenie vo WKWebView, preto prebehne v prehliadači (ASWebAuthenticationSession, PKCE).
+// Klient je typu iOS, takže nemá tajný kľúč. Obnovovací token je len v Kľúčenke, stránka dostane iba krátkodobý prístup.
+final class GoogleAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
+    typealias Reply = (Any?, String?) -> Void
+    private var session: ASWebAuthenticationSession?
+    private weak var window: NSWindow?
+    private var scheme: String { googleClient.split(separator: ".").reversed().joined(separator: ".") }
+    private var redirect: String { scheme + ":/oauth2redirect" }
+
+    func presentationAnchor(for s: ASWebAuthenticationSession) -> ASPresentationAnchor { window ?? ASPresentationAnchor() }
+
+    private func random() -> String {
+        var b = [UInt8](repeating: 0, count: 32)
+        precondition(SecRandomCopyBytes(kSecRandomDefault, b.count, &b) == errSecSuccess)
+        return b64(Data(b))
+    }
+    private func b64(_ d: Data) -> String {
+        d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    func signIn(_ params: [String: String], window w: NSWindow, reply: @escaping Reply) {
+        guard !googleClient.isEmpty else { reply(nil, "no client"); return }
+        window = w
+        session?.cancel()
+        let verifier = random(), state = random()
+        let allowed: Set = ["trigger_onepick", "allow_multiple", "prompt", "file_ids", "mimetypes", "login_hint"]
+        var q = params.filter { allowed.contains($0.key) }
+        q["client_id"] = googleClient; q["redirect_uri"] = redirect; q["response_type"] = "code"; q["state"] = state
+        q["scope"] = "https://www.googleapis.com/auth/drive.file"
+        q["code_challenge"] = b64(Data(SHA256.hash(data: Data(verifier.utf8)))); q["code_challenge_method"] = "S256"
+        var u = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        u.queryItems = q.map { URLQueryItem(name: $0.key, value: $0.value) }
+        let s = ASWebAuthenticationSession(url: u.url!, callbackURLScheme: scheme) { [weak self] back, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let e = error as? ASWebAuthenticationSessionError, e.code == .canceledLogin { reply(NSNull(), nil); return }
+                guard let back = back, let items = URLComponents(url: back, resolvingAgainstBaseURL: false)?.queryItems else {
+                    reply(nil, error?.localizedDescription ?? "sign-in"); return
+                }
+                let v = { (k: String) in items.first { $0.name == k }?.value }
+                guard v("state") == state else { reply(nil, "state"); return }
+                guard let code = v("code") else { v("error") == "access_denied" ? reply(NSNull(), nil) : reply(nil, v("error") ?? "sign-in"); return }
+                self.exchange(["grant_type": "authorization_code", "code": code, "code_verifier": verifier, "redirect_uri": self.redirect]) { r, e, _ in
+                    guard var r = r else { reply(nil, e); return }
+                    r["picked"] = v("picked_file_ids") ?? ""
+                    reply(r, nil)
+                }
+            }
+        }
+        s.presentationContextProvider = self
+        session = s
+        if !s.start() { reply(nil, "browser") }
+    }
+
+    // Bez zásahu používateľa; null znamená, že sa treba znova prihlásiť.
+    func token(_ reply: @escaping Reply) {
+        guard let refresh = load() else { reply(NSNull(), nil); return }
+        exchange(["grant_type": "refresh_token", "refresh_token": refresh]) { r, e, revoked in
+            if let r = r { reply(r, nil) } else if revoked { self.signOut(); reply(NSNull(), nil) } else { reply(nil, e) }
+        }
+    }
+    func signOut() { SecItemDelete(item as CFDictionary) }
+
+    private func exchange(_ form: [String: String], done: @escaping ([String: Any]?, String?, Bool) -> Void) {
+        var safe = CharacterSet.alphanumerics; safe.insert(charactersIn: "-._~")
+        var r = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        r.httpMethod = "POST"
+        r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        r.httpBody = form.merging(["client_id": googleClient]) { a, _ in a }
+            .map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: safe)!)" }.joined(separator: "&").data(using: .utf8)
+        URLSession(configuration: .ephemeral).dataTask(with: r) { data, _, error in
+            let j = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            DispatchQueue.main.async {
+                guard let t = j?["access_token"] as? String else {
+                    let code = j?["error"] as? String
+                    done(nil, code ?? error?.localizedDescription ?? "network", code == "invalid_grant"); return
+                }
+                if let refresh = j?["refresh_token"] as? String { self.save(refresh) }
+                done(["token": t, "expires": j?["expires_in"] as? Int ?? 3600], nil, false)
+            }
+        }.resume()
+    }
+
+    private var item: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Bundle.main.bundleIdentifier ?? appName, kSecAttrAccount as String: "google-refresh"]
+    }
+    private func save(_ t: String) {
+        signOut()
+        SecItemAdd(item.merging([kSecValueData as String: Data(t.utf8)]) { a, _ in a } as CFDictionary, nil)
+    }
+    private func load() -> String? {
+        var out: CFTypeRef?
+        let q = item.merging([kSecReturnData as String: true]) { a, _ in a }
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+}
+
 // MARK: - Aplikácia
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
@@ -119,6 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var granted = Set<String>()                                  // stránka smie čítať a písať len súbory, ktoré vybral používateľ
     var downloads: [ObjectIdentifier: (tmp: URL, name: String)] = [:]
     var terminating = false
+    let google = GoogleAuth()
 
     func applicationWillFinishLaunching(_ n: Notification) { buildMenu() }
 
@@ -231,6 +337,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         case "write":
             guard granted.contains(path), let d = Data(base64Encoded: a["data"] as? String ?? "!") else { reply(nil, "not allowed"); return }
             do { try d.write(to: URL(fileURLWithPath: path), options: .atomic); reply(true, nil) } catch { reply(nil, error.localizedDescription) }
+        case "googleAuth":
+            google.signIn(a["params"] as? [String: String] ?? [:], window: window) { reply($0, $1) }
+        case "googleToken": google.token { reply($0, $1) }
+        case "googleSignOut": google.signOut(); reply(true, nil)
         default: reply(nil, "unknown command")
         }
     }

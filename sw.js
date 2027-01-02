@@ -2,13 +2,18 @@
 // Každá verzia má vlastnú nemennú cache. Nová sa stiahne celá na pozadí a použije sa pri ďalšom spustení.
 // Predošlá cache zostáva: stránka otvorená počas aktualizácie si z nej dočíta svoje pôvodné súbory.
 // Pri vydaní zvýš VERSION a ?v= v ASSETS spolu s ?v= v index.html a APP_VERSION v app.js.
-const VERSION = 'whiteboard-v2';
+const VERSION = 'whiteboard-v3';
 const ASSETS = [
   './',
   'index.html',
-  'style.css?v=2',
-  'i18n.js?v=2',
-  'app.js?v=2',
+  'style.css?v=3',
+  'config.js?v=3',
+  'i18n.js?v=3',
+  'store.js?v=3',
+  'app.js?v=3',
+  'drive.js?v=3',
+  'docs.js?v=3',
+  'start.js?v=3',
   'manifest.webmanifest',
   'icons/icon.svg',
   'icons/icon-192.png',

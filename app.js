@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 'v2', APP_DATE = '2026-12-30';
+const APP_VERSION = 'v3', APP_DATE = '2027-01-02';
 
 /* ───────── Stav ───────── */
 const COLORS = ['#1b1f24', '#d92d20', '#f07c00', '#16833b', '#1757d6', '#8b3fd1', '#8a929e'];  // názvy sú v i18n.js
@@ -19,6 +19,10 @@ const octx = overlay.getContext('2d');
 let items = [];
 let undoStack = [], redoStack = [];
 let lastTag = null, lastTagTime = 0;
+
+/* Otvorená kresba. rev = posledná úprava, base = posledná úprava uložená v IndexedDB (store.js).
+   id je null, kým sa úložisko neotvorí alebo ak v prehliadači nie je. */
+let cur = { id: null, name: '', gen: 0, rev: 0, base: 0, readOnly: false };
 
 let tool = 'pen', color = COLORS[0], width = 4, grid = false;
 let selection = new Set();
@@ -311,6 +315,7 @@ function resize(entry) {
 
 /* ───────── História a ukladanie ───────── */
 function commit(next, tag = null) {
+  if (blocked()) return;
   const now = Date.now();
   // Súvislá zmena posuvníkom alebo šípkami je jeden krok späť.
   if (!(tag && tag === lastTag && now - lastTagTime < 900)) undoStack.push(items);
@@ -319,48 +324,67 @@ function commit(next, tag = null) {
   redoStack = [];
   setItems(next);
 }
+// Kresbu zdieľanú len na čítanie nemožno meniť, len si z nej spraviť kópiu.
+function blocked() {
+  if (cur.readOnly) toast(t('readOnly'));
+  return cur.readOnly;
+}
 function setItems(next) {
-  items = next;
+  items = next; cur.rev++;
   const alive = new Set(items.map(i => i.id));
   selection = new Set([...selection].filter(id => alive.has(id)));
   if (!alive.has(hoverId)) hoverId = null;
   scheduleSave(); syncUI(); invalidate(true);
 }
 function undo() {
-  if (op || !undoStack.length) return;
+  if (op || !undoStack.length || blocked()) return;
   redoStack.push(items); lastTag = null; setItems(undoStack.pop());
 }
 function redo() {
-  if (op || !redoStack.length) return;
+  if (op || !redoStack.length || blocked()) return;
   undoStack.push(items); lastTag = null; setItems(redoStack.pop());
 }
 
 let saveTimer = 0, saveWarned = false;
 function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 400); }
+// Otvorená kresba ide hneď do localStorage (stihne sa aj pri zatváraní) a všetky kresby do IndexedDB.
 function saveNow() {
   clearTimeout(saveTimer);
+  let ok = true;
   try {
-    localStorage.setItem(STORE, JSON.stringify({ items, pan, zoom, tool, color, width, grid },
-      (key, v) => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v));
-  } catch {
-    if (!saveWarned) toast(t('noStorage'));
-    saveWarned = true;
-  }
+    localStorage.setItem(STORE, JSON.stringify({ items, pan, zoom, tool, color, width, grid, docId: cur.id, rev: cur.rev, gen: cur.gen }, roundNum));
+  } catch { ok = false; }
+  return Docs.save().then(saved => {
+    if (ok || saved || saveWarned) return;
+    toast(t('noStorage')); saveWarned = true;
+  });
 }
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE));
-    if (!s) return;
-    const types = ['pen', 'line', 'arrow', 'rect', 'ellipse'];
-    items = (s.items || []).filter(i => i && i.id && types.includes(i.type) && Array.isArray(i.pts) &&
-      i.pts.length >= 2 && i.pts.every(Number.isFinite) && Number.isFinite(i.width) && /^#[0-9a-f]{6}$/i.test(i.color));
-    if (s.pan && Number.isFinite(s.pan.x) && Number.isFinite(s.pan.y)) pan = s.pan;
-    if (s.zoom >= ZOOM_MIN && s.zoom <= ZOOM_MAX) zoom = s.zoom;
+    if (!s) return {};
+    items = cleanItems(s.items);
+    if (s.docId) Object.assign(cur, { id: s.docId, rev: s.rev, base: s.rev, gen: s.gen });
+    setView(s);
     if (/^#[0-9a-f]{6}$/i.test(s.color)) color = s.color;
     if (s.width >= 1 && s.width <= 40) width = s.width;
     if (document.querySelector(`[data-tool="${s.tool}"]`)) tool = s.tool;
     grid = !!s.grid;
-  } catch { /* poškodené alebo nedostupné úložisko: začne sa s prázdnou plochou */ }
+    return s;
+  } catch { return {}; /* poškodené alebo nedostupné úložisko: začne sa s prázdnou plochou */ }
+}
+function setView(v) {
+  const ok = v.pan && Number.isFinite(v.pan.x) && Number.isFinite(v.pan.y) && v.zoom >= ZOOM_MIN && v.zoom <= ZOOM_MAX;
+  if (ok) { pan = { x: v.pan.x, y: v.pan.y }; zoom = v.zoom; }
+  return ok;
+}
+// Zobrazí iný obsah (otvorená kresba alebo zmena z iného zariadenia). História patrí k pôvodnému obsahu.
+function showItems(next, view) {
+  items = next; undoStack = []; redoStack = []; lastTag = null; hoverId = null;
+  const alive = new Set(items.map(i => i.id));
+  selection = new Set([...selection].filter(id => alive.has(id)));
+  if (view && !setView(view)) { pan = { x: 0, y: 0 }; zoom = 1; goHome(); }
+  syncUI(); updateCursor(); showZoom(); invalidate(true);
 }
 
 /* ───────── Úpravy ───────── */
@@ -463,20 +487,21 @@ board.addEventListener('pointerdown', e => {
   if (e.button !== 0 && !penEraser) return;
 
   const p = world(e), tol = (e.pointerType === 'touch' ? 12 : 5) / zoom;
-  const t = penEraser ? 'eraser' : tool;
+  const use = penEraser ? 'eraser' : tool;
+  if (use !== 'laser' && use !== 'select' && blocked()) { startPan(e); return; }
 
-  if (t === 'laser') {
+  if (use === 'laser') {
     op = { kind: 'laser', id: e.pointerId };
     laser.pos = screenPos(e); laser.trail.push({ ...p, t: performance.now(), start: true });
-  } else if (t === 'eraser') {
+  } else if (use === 'eraser') {
     op = { kind: 'erase', id: e.pointerId, last: p, ids: new Set(), tol };
     eraseTo(p);
-  } else if (t === 'select') {
+  } else if (use === 'select') {
     startSelect(e, p, tol);
   } else {
-    const pts = t === 'pen' ? [p.x, p.y] : [p.x, p.y, p.x, p.y];
+    const pts = use === 'pen' ? [p.x, p.y] : [p.x, p.y, p.x, p.y];
     op = { kind: 'draw', id: e.pointerId, a: p, last: p, sx: e.clientX, sy: e.clientY,
-           item: { id: newId(), type: t, color, width, pts } };
+           item: { id: newId(), type: use, color, width, pts } };
   }
   syncUI(); invalidate(true);
 });
@@ -733,7 +758,10 @@ PHONE.addEventListener('change', closePopups);
 
 let toastTimer = 0;
 function toast(msg) {
-  $('toast').textContent = msg; $('toast').classList.add('show');
+  const el = $('toast');
+  // Popover je vždy navrchu, aj nad otvoreným dialógom.
+  if (el.showPopover) { if (el.matches(':popover-open')) el.hidePopover(); el.showPopover(); }
+  el.textContent = msg; el.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3200);
 }
 
@@ -777,9 +805,9 @@ function renderSVG() {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${n(w)}" height="${n(h)}" ` +
     `viewBox="${n(b.x0 - pad)} ${n(b.y0 - pad)} ${n(w)} ${n(h)}">\n${shapes.join('\n')}\n</svg>\n`;
 }
-async function deliver(blob, ext) {
+async function deliver(blob, ext, base) {
   const d = new Date(), z = n => String(n).padStart(2, '0');
-  const name = `whiteboard-${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}.${ext}`;
+  const name = base ? `${base.replace(/[\\/:*?"<>|]+/g, '-')}.${ext}` : `whiteboard-${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}.${ext}`;
   // Na telefóne systémové zdieľanie: uložiť do Fotiek či Súborov alebo rovno poslať.
   if (matchMedia('(hover: none) and (pointer: coarse)').matches && navigator.canShare) {
     const data = { files: [new File([blob], name, { type: blob.type })] };
@@ -829,12 +857,12 @@ Object.entries({ undo, redo, clear: clearAll, grid: toggleGrid, copy: copyPNG, c
   dup: duplicateSelection, del: deleteSelection, help: () => $('helpDialog').showModal() })
   .forEach(([id, fn]) => $(id).onclick = () => fn());
 $('helpClose').onclick = () => $('helpDialog').close();
-$('helpDialog').onclick = e => { if (e.target === $('helpDialog')) $('helpDialog').close(); };
+document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
 
 const TOOL_KEYS = { v: 'select', p: 'pen', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', e: 'eraser', k: 'laser' };
 
 addEventListener('keydown', e => {
-  if ($('helpDialog').open) return;
+  if (document.querySelector('dialog[open]')) return;
   const key = e.key.toLowerCase(), onControl = e.target instanceof Element && e.target.closest('button, input');
   if (e.metaKey || e.ctrlKey) {
     if (e.altKey) return;
@@ -926,6 +954,8 @@ function setLang(l) {
       return [dt, dd];
     }));
   }
+  $('privacy').textContent = t('privacy');
+  Docs.render();
   $('version').textContent = `${APP_VERSION} · ${APP_DATE}`;
   syncUI();
 }
@@ -954,11 +984,3 @@ $('install').onclick = async () => {
 if ('serviceWorker' in navigator && /^http/.test(location.protocol))
   navigator.serviceWorker.register('sw.js').catch(() => {});
 $('full').hidden = !document.fullscreenEnabled;  // iPhone celú obrazovku pre web nemá
-
-/* ───────── Štart ───────── */
-load();
-resize();
-const ro = new ResizeObserver(es => resize(es[0]));
-try { ro.observe(board, { box: 'device-pixel-content-box' }); } catch { ro.observe(board); }
-addEventListener('resize', () => { if (window.devicePixelRatio !== k) resize(); });
-initLang(); showZoom();

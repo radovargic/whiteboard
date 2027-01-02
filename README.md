@@ -2,15 +2,23 @@
 
 Infinite whiteboard for drawing and pointing during meetings, in English and Slovak: **https://radovargic.github.io/whiteboard/** ([slovensky](https://radovargic.github.io/whiteboard/?lang=sk))
 
-Static page (HTML + CSS + JS), no libraries, no build step. The drawing stays in your browser.
+Static page (HTML + CSS + JS), no libraries, no build step. Drawings stay in your browser, unless you turn on the optional Google Drive sync.
 
 - pen, line, arrow, rectangle, ellipse, stroke eraser and a laser pointer with a fading trail
 - every stroke can be selected, moved, duplicated, recolored, resized in width and deleted; full undo
 - line width 1–40 px, any color
 - endless board with zoom from 1 % to 6400 %
+- several drawings, each can be saved to a `.whiteboard` file and opened again
+- optional sync and sharing through your own Google Drive
 - export to SVG (every stroke is a separate vector object), PNG or clipboard (the whole drawing or just the selection)
 
 Lines pass exactly through the recorded pointer positions and are rendered on whole device pixels, so a finished stroke looks the same as while drawing it and does not blur when moved.
+
+## Google Drive sync (optional)
+
+Off by default; until you connect an account, the app neither loads anything from Google nor sends anything there. When on, drawings are stored as files in the `Whiteboard` folder of your own Google Drive and shared with Drive's own permissions. The app asks only for the `drive.file` scope, so it sees just the files it created or that you picked. If a drawing was changed on two devices, the second version is kept as a copy.
+
+The OAuth client IDs are in `config.js` (web) and `macos/app.conf` (macOS, client type iOS). They are public; a client secret must never be added. While they are empty, sync is not offered.
 
 ## Install on a phone or computer (PWA)
 
@@ -29,6 +37,8 @@ The drawing is kept separately from the browser version. Build: `macos/build_dmg
 ## Files
 
 - `app.js` – drawing, selection, history, export
+- `store.js` – drawings in IndexedDB and the `.whiteboard` file format; `docs.js` – list of drawings; `drive.js` – Google sign-in, sync and sharing; `start.js` – startup
+- `tests/mock_google.js` – local server with a stand-in for Google Drive: `node tests/mock_google.js`, then http://localhost:8123/
 - `i18n.js` – texts
 - `index.html`, `style.css` – page and layout; the phone layout condition is in `PHONE` in `app.js` and in the last `@media` of `style.css`
 - `manifest.webmanifest`, `sw.js`, `icons/` – installation and offline mode
